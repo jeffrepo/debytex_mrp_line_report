@@ -3,8 +3,44 @@
     <record id="view_mrp_production_form_capacity_reprocess" model="ir.ui.view">
         <field name="name">mrp.production.form.capacity.reprocess</field>
         <field name="model">mrp.production</field>
-        <field name="inherit_id" ref="mrp.mrp_production_form_view"/>
+        <field name="inherit_id" ref="custom_novici.view_mrp_production_form_register_rollos"/>
         <field name="arch" type="xml">
+            <xpath expr="(//header/button[@name='button_mark_done'])[1]" position="attributes">
+                <attribute name="invisible" add="capacity_reprocess_plan_id" separator=" or "/>
+            </xpath>
+            <xpath expr="(//header/button[@name='button_mark_done'])[2]" position="attributes">
+                <attribute name="invisible" add="capacity_reprocess_plan_id" separator=" or "/>
+            </xpath>
+            <xpath expr="(//header/button[@name='button_mark_done'])[3]" position="attributes">
+                <attribute name="invisible" add="capacity_reprocess_plan_id" separator=" or "/>
+            </xpath>
+            <xpath expr="(//header/button[@name='button_mark_done'])[4]" position="attributes">
+                <attribute name="invisible" add="capacity_reprocess_plan_id" separator=" or "/>
+            </xpath>
+            <xpath expr="//header/button[@name='action_open_workcenter_selector_iniciar_turno']" position="attributes">
+                <attribute name="invisible" add="capacity_reprocess_plan_id" separator=" or "/>
+            </xpath>
+            <xpath expr="//button[@name='action_open_registro_rollo']" position="attributes">
+                <attribute name="invisible" add="capacity_reprocess_plan_id" separator=" or "/>
+            </xpath>
+            <xpath expr="//button[@name='action_open_consumo_real']" position="attributes">
+                <attribute name="invisible" add="capacity_reprocess_plan_id" separator=" or "/>
+            </xpath>
+            <xpath expr="//button[@name='action_open_add_component_materias_primas']" position="attributes">
+                <attribute name="invisible" add="capacity_reprocess_plan_id" separator=" or "/>
+            </xpath>
+            <xpath expr="//button[@name='action_open_subproducto_reproceso']" position="attributes">
+                <attribute name="invisible" add="capacity_reprocess_plan_id" separator=" or "/>
+            </xpath>
+            <xpath expr="//button[@name='action_open_subproducto_reproceso_mareado']" position="attributes">
+                <attribute name="invisible" add="capacity_reprocess_plan_id" separator=" or "/>
+            </xpath>
+            <xpath expr="//header" position="inside">
+                <button name="action_open_capacity_reprocess_receipt" type="object"
+                        string="Enviar reproceso a almacén" class="btn-primary"
+                        groups="mrp.group_mrp_user"
+                        invisible="not capacity_reprocess_plan_id or state in ('done', 'cancel')"/>
+            </xpath>
             <xpath expr="//sheet" position="inside">
                 <field name="capacity_reprocess_plan_id" invisible="1"/>
             </xpath>
@@ -16,6 +52,11 @@
                         <field name="capacity_reprocess_plan_id"
                                readonly="1"
                                options="{'no_create': True}"/>
+                        <field name="qty_produced" string="Cantidad ingresada (kg)"
+                               invisible="state != 'done'" readonly="1"/>
+                        <field name="lot_producing_id" string="Lote ingresado"
+                               invisible="state != 'done' or not lot_producing_id"
+                               readonly="1"/>
                     </group>
                     <field name="capacity_reprocess_result_ids" readonly="1">
                         <list create="0" delete="0" edit="0">
@@ -28,11 +69,9 @@
                             <field name="estimated_weight_kg" sum="Peso total"/>
                         </list>
                     </field>
-                    <div class="alert alert-info mt-3" role="alert">
-                        Estas líneas conservan el desglose del refile fijo y del
-                        ancho sobrante. La cantidad total de la orden está expresada
-                        en kilogramos y el inventario se actualizará al completar la
-                        orden mediante el flujo normal de fabricación.
+                    <div class="alert alert-info mt-3" role="alert"
+                         invisible="state in ('done', 'cancel')">
+                        Confirme el peso real con Enviar reproceso a almacén.
                     </div>
                 </page>
             </xpath>
