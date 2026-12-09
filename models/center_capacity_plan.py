@@ -370,12 +370,20 @@ class MrpCenterCapacityPlan(models.Model):
             raise UserError(
                 _("Finalice el turno antes de generar el reproceso.")
             )
-        if not self.can_generate_reprocess:
+        if not self.reprocess_total_width_cm:
             raise UserError(
                 _(
                     "No existe ancho de refile o sobrante para generar "
                     "reproceso."
                 )
+            )
+        if not self.reprocess_roll_quantity:
+            raise UserError(
+                _("No se encontraron rollos activos en el cierre de este turno.")
+            )
+        if not self.can_generate_reprocess:
+            raise UserError(
+                _("Revise el gramaje y los metros por rollo de la propuesta.")
             )
         wizard = self.env[
             "debytex.mrp.center.capacity.reprocess.wizard"
@@ -903,20 +911,32 @@ class MrpCenterCapacityPlan(models.Model):
         return float(match.group(0).replace(",", ".")) if match else 0.0
 
     def _capacity_reprocess_roll_quantity(self):
-        """Use actual registered rolls, falling back to the planned maximum."""
+        """Estimate from the plan until it closes, then count only its rolls."""
         self.ensure_one()
-        quantities = {}
-        if self.id and self.state == "closed":
-            turns = self._capacity_closed_turns()
-            rolls = self.env["produccion.rollo.line"].search(
-                [("turno_id", "in", turns.ids)]
-            )
-            for roll in rolls:
-                production_id = roll.production_id.id
-                quantities[production_id] = quantities.get(production_id, 0) + 1
-        if quantities:
-            return float(max(quantities.values()))
-        return max(self.line_ids.mapped("allocated_rolls") or [0.0])
+        if self.state != "closed":
+            return max(self.line_ids.mapped("allocated_rolls"), default=0.0)
+
+        quantities = []
+        closures = self.env["produccion.turno.cierre"]
+        for line in self.line_ids.filtered("execution_production_id"):
+            production = line.execution_production_id
+            shift = line.shift_history_id
+            closure = shift.turn_closure_id
+            if not closure and self.started_at and self.closed_at:
+                # Older proposals may lack a direct link to their closure.
+                domain = [
+                    ("production_id", "=", production.id),
+                    ("fecha_cierre", ">=", self.started_at),
+                    ("fecha_cierre", "<=", self.closed_at),
+                ]
+                if shift.started_at:
+                    domain.append(("fecha_inicio", "=", shift.started_at))
+                matches = closures.search(domain, limit=2)
+                if len(matches) == 1:
+                    closure = matches
+            if closure and closure.production_id == production:
+                quantities.append(len(closure.rollo_ids.filtered("active")))
+        return max(quantities, default=0.0)
 
     def _capacity_reprocess_result_values(self, roll_quantity=None):
         self.ensure_one()
@@ -943,6 +963,9 @@ class MrpCenterCapacityPlan(models.Model):
         "attribute_filter_ids.value_id",
         "line_ids.allocated_rolls",
         "line_ids.execution_production_id",
+        "line_ids.shift_history_id.turn_closure_id.rollo_ids.active",
+        "started_at",
+        "closed_at",
         "reprocess_production_id",
     )
     def _compute_reprocess_summary(self):
@@ -1009,13 +1032,22 @@ class MrpCenterCapacityPlan(models.Model):
                         result["estimated_weight_kg"],
                     )
                 )
-            status = (
-                _("Orden creada: %s") % plan.reprocess_production_id.display_name
-                if plan.reprocess_production_id
-                else _(
+            if plan.reprocess_production_id:
+                status = _("Orden creada: %s") % (
+                    plan.reprocess_production_id.display_name
+                )
+            elif plan.state != "closed":
+                status = _(
                     "La orden podrá generarse cuando el turno esté finalizado."
                 )
-            )
+            elif not plan.reprocess_roll_quantity:
+                status = _(
+                    "No se encontraron rollos activos en el cierre de este turno."
+                )
+            elif not plan.can_generate_reprocess:
+                status = _("Revise el gramaje y los metros por rollo de la propuesta.")
+            else:
+                status = _("Revise las cantidades en Generar reproceso.")
             plan.reprocess_preview_html = (
                 '<div class="card border-info mb-3"><div class="card-header">'
                 '<strong>Reproceso estimado</strong></div><div class="card-body">'

@@ -117,25 +117,71 @@ class MrpCenterCapacityReprocessWizard(models.TransientModel):
         default_code = "REPROC-CAP-%s" % "-".join(
             str(item.value_id.id) for item in items
         )
-        product = self.env["product.product"].search(
-            [
-                "|",
-                ("product_tmpl_id.capacity_reprocess_signature", "=", default_code),
-                "&",
-                ("name", "=", self.product_name),
-                ("categ_id.name", "=", "Reproceso"),
-            ],
-            limit=1,
+        uom_kg = self.env.ref("uom.product_uom_kgm", raise_if_not_found=False)
+        if not uom_kg:
+            raise UserError(_("No se encontró la unidad de medida Kilogramos."))
+        templates = self.env["product.template"].with_context(
+            skip_code_generation=True, active_test=True
         )
-        if product:
-            if not product.product_tmpl_id.capacity_reprocess_signature:
-                product.product_tmpl_id.sudo().capacity_reprocess_signature = (
-                    default_code
-                )
-            if "is_reproceso" in product._fields and not product.is_reproceso:
-                product.sudo().is_reproceso = True
-            return product
+        template = templates.with_context(active_test=False).search(
+            [("capacity_reprocess_signature", "=", default_code)], limit=1
+        )
+        if template and not template.active:
+            raise UserError(
+                _("El producto de reproceso %s está archivado.")
+                % template.display_name
+            )
+        template = template.with_context(active_test=True)
+        value_ids = {item.value_id.id for item in items}
+        if not template:
+            candidates = templates.search(
+                [
+                    ("name", "=", self.product_name),
+                    ("categ_id.name", "=", "Reproceso"),
+                    ("capacity_reprocess_signature", "=", False),
+                    ("uom_id", "=", uom_kg.id),
+                ]
+            )
+            template = candidates.filtered(
+                lambda candidate: set(candidate.attribute_line_ids.value_ids.ids)
+                == value_ids
+            )[:1]
+        if not template:
+            template = self._create_reprocess_template(
+                templates, items, default_code, uom_kg
+            )
 
+        template_values = (
+            template.valid_product_template_attribute_line_ids.product_template_value_ids
+        )
+        combination = template_values.filtered(
+            lambda value: value.ptav_active
+            and value.product_attribute_value_id.id in value_ids
+        )
+        if set(combination.product_attribute_value_id.ids) != value_ids:
+            raise UserError(
+                _(
+                    "Los atributos del producto de reproceso no coinciden "
+                    "con la propuesta."
+                )
+            )
+
+        # The attributes are dynamic: creating the template may leave it with no variant.
+        product = template.sudo()._create_product_variant(combination.sudo())
+        if not product or not product.active or product.uom_id != uom_kg:
+            raise UserError(
+                _("No se pudo obtener una variante activa en kilogramos para %s.")
+                % template.display_name
+            )
+        if not product.default_code:
+            product.default_code = default_code
+        if not product.is_reproceso:
+            product.is_reproceso = True
+        if not template.capacity_reprocess_signature:
+            template.sudo().capacity_reprocess_signature = default_code
+        return product.with_env(self.env)
+
+    def _create_reprocess_template(self, templates, items, default_code, uom_kg):
         category = self.env["product.category"].search(
             [("name", "=", "Reproceso")], limit=1
         )
@@ -147,16 +193,6 @@ class MrpCenterCapacityReprocessWizard(models.TransientModel):
                     "property_valuation": "real_time",
                 }
             )
-        uom_kg = self.env.ref("uom.product_uom_kgm", raise_if_not_found=False)
-        if not uom_kg:
-            uom_kg = self.env["uom.uom"].search(
-                [("category_id", "=", self.env.ref("uom.product_uom_categ_kgm").id)],
-                limit=1,
-            )
-        if not uom_kg:
-            raise UserError(
-                _("No se encontró la unidad de medida Kilogramos.")
-            )
         values = {
             "name": self.product_name,
             "default_code": default_code,
@@ -165,6 +201,7 @@ class MrpCenterCapacityReprocessWizard(models.TransientModel):
             "is_storable": True,
             "purchase_ok": False,
             "sale_ok": False,
+            "is_reproceso": True,
             "tracking": "none",
             "categ_id": category.id,
             "uom_id": uom_kg.id,
@@ -179,18 +216,7 @@ class MrpCenterCapacityReprocessWizard(models.TransientModel):
                 for item in items
             ],
         }
-        if "is_reproceso" in self.env["product.template"]._fields:
-            values["is_reproceso"] = True
-        template = (
-            self.env["product.template"]
-            .with_context(skip_code_generation=True)
-            .sudo()
-            .create(values)
-        )
-        product = template.product_variant_id
-        if "is_reproceso" in product._fields and not product.is_reproceso:
-            product.sudo().is_reproceso = True
-        return product
+        return templates.sudo().create(values)
 
     def action_create_reprocess_order(self):
         self.ensure_one()
