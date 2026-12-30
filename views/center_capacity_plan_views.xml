@@ -80,11 +80,11 @@
                             class="btn-secondary"
                             invisible="not reprocess_production_id"/>
                     <button name="action_send_all_to_stock"
-                            string="Enviar todas a Almacén"
+                            string="Enviar rollos a almacén"
                             type="object"
                             class="btn-primary"
                             invisible="state != 'closed'"
-                            confirm="Se enviarán a almacén todas las órdenes pendientes de esta propuesta. ¿Desea continuar?"/>
+                            confirm="Se enviarán los rollos registrados y se conservarán las cantidades pendientes para otro turno. ¿Desea continuar?"/>
                     <button name="action_final_production_report_all"
                             string="Reporte Final General"
                             type="object"
@@ -110,9 +110,9 @@
 
                     <div class="alert alert-info" role="alert" invisible="state != 'draft'">
                         <strong>Propuesta de fabricación conjunta.</strong>
-                        Seleccione Peso, Color y Metros por rollo y complete la
-                        cantidad de cada orden compatible. Al presionar Iniciar turno
-                        se solicitarán los parámetros de operación de cada producto.
+                        Seleccione Peso, Color y Metros por rollo. Las órdenes
+                        confirmadas o en progreso sin turno activo estarán disponibles
+                        para agregar. Al iniciar se capturan los parámetros una sola vez.
                     </div>
                     <div class="alert alert-success" role="alert" invisible="state != 'started'">
                         Los turnos fueron iniciados correctamente el

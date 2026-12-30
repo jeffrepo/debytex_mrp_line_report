@@ -1,6 +1,7 @@
 """Pure helpers for previewing work-center width allocation."""
 
 import math
+from decimal import Decimal, ROUND_HALF_UP
 
 
 def _non_negative(value):
@@ -86,6 +87,24 @@ def compute_reprocess_results(
     return results
 
 
+def shaft_runs(roll_quantities, lanes):
+    """Estimate runs from the busiest order and its rolls per run."""
+    return max(
+        (
+            math.ceil(_non_negative(quantity) / max(int(bands), 1))
+            for quantity, bands in zip(roll_quantities, lanes)
+        ),
+        default=0,
+    )
+
+
+def capacity_consumption_weights(widths, lanes, *, by_weight, reprocess_width):
+    """Fabric shares follow the shaft layout; discrete materials follow bands."""
+    if by_weight:
+        return list(widths) + [reprocess_width]
+    return list(lanes) + [0.0]
+
+
 def maximum_lanes(*, useful_width_cm, product_width_cm):
     """Return how many equal-width product lanes fit in the useful width."""
     useful_width = _non_negative(useful_width_cm)
@@ -100,8 +119,8 @@ def has_required_attribute_values(product_value_ids, required_value_ids):
     return bool(required_values) and required_values.issubset(product_values)
 
 
-def prorate_quantity(total_quantity, weights):
-    """Distribute a quantity proportionally while preserving the exact total."""
+def prorate_quantity(total_quantity, weights, *, rounding=None):
+    """Split a quantity, optionally in multiples of the unit's rounding."""
     total = _non_negative(total_quantity)
     normalized_weights = [_non_negative(weight) for weight in weights]
     weight_total = sum(normalized_weights)
@@ -110,12 +129,29 @@ def prorate_quantity(total_quantity, weights):
     if not weight_total:
         return [0.0] * len(normalized_weights)
 
+    if rounding:
+        step = Decimal(str(rounding))
+        units = (Decimal(str(total)) / step).to_integral_value(rounding=ROUND_HALF_UP)
+        decimal_weights = [Decimal(str(weight)) for weight in normalized_weights]
+        decimal_total = sum(decimal_weights)
+        exact_shares = [units * weight / decimal_total for weight in decimal_weights]
+        whole_shares = [int(share) for share in exact_shares]
+        by_remainder = sorted(
+            range(len(exact_shares)),
+            key=lambda index: exact_shares[index] - whole_shares[index],
+            reverse=True,
+        )
+        for index in by_remainder[: int(units) - sum(whole_shares)]:
+            whole_shares[index] += 1
+        return [float(share * step) for share in whole_shares]
+
     result = []
     remaining = total
+    last_recipient = max(index for index, weight in enumerate(normalized_weights) if weight)
     for index, weight in enumerate(normalized_weights):
         quantity = (
             remaining
-            if index == len(normalized_weights) - 1
+            if index == last_recipient
             else total * weight / weight_total
         )
         result.append(quantity)

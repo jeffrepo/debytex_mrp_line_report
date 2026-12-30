@@ -1,12 +1,14 @@
 import unittest
 
 from services.capacity import (
+    capacity_consumption_weights,
     compute_quantity_allocation,
     compute_reprocess_results,
     compute_width_capacity,
     has_required_attribute_values,
     maximum_lanes,
     prorate_quantity,
+    shaft_runs,
 )
 
 
@@ -118,6 +120,27 @@ class TestWidthCapacity(unittest.TestCase):
 
     def test_proration_without_weights_allocates_nothing(self):
         self.assertEqual(prorate_quantity(25, [0, 0]), [0.0, 0.0])
+
+    def test_full_shaft_assigns_consumption_to_both_orders_and_reprocess(self):
+        weights = capacity_consumption_weights(
+            [2 * 106, 4 * 6], [2, 4], by_weight=True, reprocess_width=20 + 4,
+        )
+        self.assertEqual(prorate_quantity(208, weights, rounding=0.01), [169.60, 19.20, 19.20])
+
+    def test_consumables_by_unit_leave_nothing_for_reprocess(self):
+        weights = capacity_consumption_weights(
+            [2 * 106, 4 * 6], [2, 4], by_weight=False, reprocess_width=20 + 4,
+        )
+        self.assertEqual(prorate_quantity(6, weights, rounding=1), [2, 4, 0])
+
+    def test_rounding_keeps_whole_units_and_never_assigns_to_zero_width(self):
+        self.assertEqual(prorate_quantity(5, [2, 4, 0], rounding=1), [2, 3, 0])
+        self.assertEqual(prorate_quantity(0.02, [1, 1, 1], rounding=0.01), [0.01, 0.01, 0])
+
+    def test_multiple_lanes_do_not_multiply_reprocess_from_the_same_shaft_run(self):
+        self.assertEqual(shaft_runs([2, 4], [2, 4]), 1)
+        self.assertEqual(shaft_runs([3, 4], [2, 4]), 2)
+        self.assertEqual(shaft_runs([0, 0], [2, 4]), 0)
 
     def test_reprocess_splits_fixed_trim_and_includes_free_width(self):
         results = compute_reprocess_results(

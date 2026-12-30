@@ -15,17 +15,16 @@
                             <field name="workcenter_id" readonly="1"/>
                         </group>
                         <group>
-                            <field name="total_rolls" readonly="1"/>
+                            <field name="total_width_cm" readonly="1"/>
                         </group>
                     </group>
                     <div class="alert alert-info" role="alert">
-                        Registre la cantidad consumida en la columna correspondiente.
-                        Odoo la distribuirá entre todas las órdenes activas, en
-                        proporción a los rollos asignados a cada una, y creará el
-                        componente en las órdenes donde todavía no exista.
-                        Si las órdenes no tienen componentes, utilice
-                        <strong>Agregar material manual</strong>; el componente se
-                        creará automáticamente en cada orden activa.
+                        Capture el consumo total de cada material. Los materiales
+                        por peso se reparten por ancho ocupado, incluido el refile
+                        y el sobrante que se destinan al reproceso. Los demás se
+                        reparten por bandas entre las órdenes. Use
+                        <strong>Agregar material manual</strong> para capturar
+                        componentes que todavía no aparecen en la lista.
                     </div>
                     <field name="line_ids"
                            nolabel="1"
@@ -49,7 +48,7 @@
                                    sum="Total a registrar"/>
                             <field name="product_uom_id" readonly="1"/>
                             <field name="distribution_preview"
-                                   string="Distribución por orden"
+                                   string="Distribución"
                                    readonly="1"
                                    optional="show"/>
                         </list>

@@ -1,6 +1,6 @@
 {
     "name": "Debytex - Reporte de Producción por Línea",
-    "version": "18.0.1.16.0",
+    "version": "18.0.1.17.0",
     "category": "Manufacturing/Reporting",
     "summary": "Reporte técnico y general de producción por línea",
     "description": """
@@ -26,6 +26,7 @@
         "views/production_line_report_views.xml",
         "views/center_capacity_plan_views.xml",
         "views/mrp_capacity_reprocess_views.xml",
+        "views/registro_rollo_wizard_views.xml",
         "wizard/capacity_start_wizard_views.xml",
         "wizard/capacity_material_wizard_views.xml",
         "wizard/capacity_reprocess_wizard_views.xml",

@@ -221,7 +221,10 @@ class MrpCenterCapacityReprocessWizard(models.TransientModel):
     def action_create_reprocess_order(self):
         self.ensure_one()
         plan = self.plan_id.exists()
-        if not plan or plan.state != "closed":
+        if not plan:
+            raise UserError(_("No se encontró el plan de capacidad."))
+        plan._lock_capacity_plan()
+        if plan.state != "closed":
             raise UserError(
                 _("El turno debe estar finalizado para crear el reproceso.")
             )
@@ -234,10 +237,7 @@ class MrpCenterCapacityReprocessWizard(models.TransientModel):
         )
         if existing:
             plan.reprocess_production_id = existing.id
-            raise UserError(
-                _("Este plan ya generó la orden de reproceso %s.")
-                % existing.display_name
-            )
+            return plan.action_open_reprocess_production()
         lines = self.line_ids.filtered(
             lambda line: line.width_cm > 0
             and line.roll_quantity > 0
@@ -282,6 +282,7 @@ class MrpCenterCapacityReprocessWizard(models.TransientModel):
                 }
             )
         production = self.env["mrp.production"].create(production_values)
+        production._prepare_capacity_reprocess_components()
         plan.write({"reprocess_production_id": production.id})
         production.message_post(
             body=_(

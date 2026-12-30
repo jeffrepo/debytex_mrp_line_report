@@ -74,21 +74,25 @@ las líneas de producción de Debytex/ECOWOOL.
   historiales; después se asigna el centro y se arrancan los cronómetros sin
   consumir materiales.
 - El botón general **Consumir materiales** muestra una tabla tipo Componentes,
-  sin teclado emergente, captura una sola cantidad por material y la prorratea
-  entre todas las órdenes activas según los rollos asignados a cada una. Si el
-  componente falta en alguna orden, se crea automáticamente antes del consumo.
-  Si las órdenes no tienen componentes, la misma ventana permite agregar el
-  material manualmente; Odoo crea el movimiento correspondiente en cada orden
-  activa antes de registrar el consumo prorrateado.
+  captura una cantidad por material y permite agregar componentes manualmente.
+  Los materiales por peso se distribuyen según el ancho ocupado. El refile y
+  el sobrante reciben su parte en la orden de reproceso. Los materiales en otras
+  unidades se distribuyen por bandas entre las órdenes de fabricación.
 - Cada fila permite **Registrar rollo** mientras el turno está activo y
   **Reetiquetar rollo** después de finalizarlo, conservando la validación y el
-  PIN de supervisor de `custom_novici`. El botón de reetiquetado permanece
+  PIN de supervisor de `custom_novici`. La captura muestra el folio y el
+  producto de la fila. El botón de reetiquetado permanece
   disponible en cada línea cerrada para acceder también a rollos históricos.
   Las impresiones y las demás acciones operativas se ejecutan desde los botones
   generales del encabezado.
-- El encabezado ofrece también acciones generales para enviar a almacén todas
-  las órdenes pendientes, imprimir todas las órdenes y generar un único reporte
-  final o archivo Excel consolidado con los rollos de toda la propuesta.
+- **Enviar rollos a almacén** procesa las órdenes con rollos registrados en el
+  turno. Las órdenes vacías quedan pendientes y el saldo se conserva en una
+  orden parcial cuando corresponde. El Excel del turno identifica también las
+  órdenes que quedaron sin rollos.
+- La orden de reproceso conserva el detalle del refile y el sobrante, los
+  materiales asignados y el peso. **Enviar reproceso a almacén** registra el
+  peso real, el lote cuando aplica y el consumo de esos materiales. Si el almacén
+  usa posproducción, almacén valida el traslado de recepción correspondiente.
 
 ## Regla de cálculo
 

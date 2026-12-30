@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_registro_rollo_wizard_form_production" model="ir.ui.view">
+        <field name="name">registro.rollo.wizard.form.production</field>
+        <field name="model">registro.rollo.wizard</field>
+        <field name="inherit_id" ref="custom_novici.view_registro_rollo_wizard_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='peso_rollo']" position="before">
+                <field name="capacity_plan_line_id" invisible="1" force_save="1"/>
+                <field name="production_id" readonly="1" force_save="1"
+                       options="{'no_open': True}"/>
+                <field name="roll_product_id" readonly="1" options="{'no_open': True}"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>

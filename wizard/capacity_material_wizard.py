@@ -1,10 +1,11 @@
 from collections import defaultdict
+from math import isfinite
 
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
-from odoo.tools import float_compare
+from odoo.tools import float_compare, float_round
 
-from ..services.capacity import prorate_quantity
+from ..services.capacity import capacity_consumption_weights, prorate_quantity
 
 
 class MrpCenterCapacityMaterialWizard(models.TransientModel):
@@ -23,15 +24,16 @@ class MrpCenterCapacityMaterialWizard(models.TransientModel):
         string="Centro de trabajo",
         readonly=True,
     )
-    total_rolls = fields.Float(
-        string="Rollos base del prorrateo",
-        compute="_compute_total_rolls",
+    total_width_cm = fields.Float(
+        related="plan_id.total_width_cm",
+        string="Ancho del eje (cm)",
     )
     line_ids = fields.One2many(
         "debytex.mrp.center.capacity.material.wizard.line",
         "wizard_id",
         string="Materiales",
     )
+    applied = fields.Boolean(copy=False, readonly=True)
 
     @api.model
     def create_from_plan(self, plan):
@@ -63,6 +65,12 @@ class MrpCenterCapacityMaterialWizard(models.TransientModel):
                     groups[key]["source_locations"].add(
                         move.location_id.display_name
                     )
+        for consumption in plan.reprocess_consumption_ids:
+            key = (consumption.product_id.id, consumption.product_uom_id.id)
+            products[key] = consumption.product_id
+            units[key] = consumption.product_uom_id
+            groups[key]["consumed_quantity"] += consumption.quantity
+            groups[key]["source_locations"].add(consumption.location_id.display_name)
 
         ordered_keys = sorted(
             groups,
@@ -102,19 +110,14 @@ class MrpCenterCapacityMaterialWizard(models.TransientModel):
             }
         )
 
-    @api.depends("plan_id.line_ids.quantity_to_process")
-    def _compute_total_rolls(self):
-        for wizard in self:
-            wizard.total_rolls = sum(
-                max(line.quantity_to_process, 0.0)
-                for line in wizard.plan_id.line_ids
-                if line.execution_production_id.fecha_inicio_turno
-            )
-
     def action_apply_consumption(self):
         self.ensure_one()
+        self.plan_id._lock_capacity_plan()
+        self.invalidate_recordset(["applied"])
         if self.plan_id.state != "started":
             raise UserError(_("Sólo puede consumir durante un turno activo."))
+        if self.applied:
+            return {"type": "ir.actions.act_window_close"}
 
         captured_lines = self.line_ids.filtered(
             lambda item: item.quantity_to_consume > 0
@@ -127,6 +130,7 @@ class MrpCenterCapacityMaterialWizard(models.TransientModel):
             allocations.extend(line._prorated_allocations())
         self._check_stock(allocations)
         self._save_allocations(allocations)
+        self.applied = True
         return {"type": "ir.actions.act_window_close"}
 
     def _check_stock(self, allocations):
@@ -134,16 +138,22 @@ class MrpCenterCapacityMaterialWizard(models.TransientModel):
         products = {}
         locations = {}
         for allocation in allocations:
-            move = allocation["move"]
-            product = move.product_id
-            location = move.location_id
-            quantity = move.product_uom._compute_quantity(
-                allocation["quantity"], product.uom_id
+            product = allocation["product"]
+            location = allocation["location"]
+            quantity = allocation["uom"]._compute_quantity(
+                allocation["quantity"], product.uom_id, round=False,
             )
             key = (product.id, location.id)
             required_by_stock[key] += quantity
             products[key] = product
             locations[key] = location
+
+        recorded = defaultdict(float)
+        for entry in self.plan_id.reprocess_consumption_ids:
+            key = (entry.product_id.id, entry.location_id.id)
+            recorded[key] += entry.product_uom_id._compute_quantity(
+                entry.quantity, entry.product_id.uom_id, round=False,
+            )
 
         shortages = []
         for key, required in required_by_stock.items():
@@ -154,12 +164,14 @@ class MrpCenterCapacityMaterialWizard(models.TransientModel):
             quants = self.env["stock.quant"].sudo().search(
                 [
                     ("product_id", "=", product.id),
-                    ("location_id", "=", location.id),
+                    ("location_id", "child_of", location.id),
+                    ("company_id", "in", [False, self.plan_id.company_id.id]),
                 ]
             )
             available = sum(quants.mapped("quantity")) - sum(
                 quants.mapped("reserved_quantity")
             )
+            available -= recorded[key]
             if float_compare(
                 required,
                 available,
@@ -189,12 +201,22 @@ class MrpCenterCapacityMaterialWizard(models.TransientModel):
         productions = self.env["mrp.production"]
         created_moves = self.env["stock.move"]
         for allocation in allocations:
-            move = allocation["move"]
             production = allocation["production"]
             quantity = allocation["quantity"]
             if quantity <= 0:
                 continue
-            if allocation.get("move_created"):
+            if not production:
+                self.env["debytex.mrp.center.capacity.reprocess.consumption"].create({
+                    "plan_id": self.plan_id.id,
+                    "product_id": allocation["product"].id,
+                    "product_uom_id": allocation["uom"].id,
+                    "location_id": allocation["location"].id,
+                    "quantity": quantity,
+                })
+                continue
+            move = allocation["move"]
+            if not move:
+                move = allocation["line"]._create_component_move(production, quantity)
                 created_moves |= move
             self.env["consumo.material.turno"].sudo().create(
                 {
@@ -223,8 +245,7 @@ class MrpCenterCapacityMaterialWizard(models.TransientModel):
             consumption_wizard.recalcular_totales_consumo(production.id)
             production.message_post(
                 body=_(
-                    "Consumo general prorrateado desde %(plan)s según los "
-                    "rollos asignados:<br/>%(detail)s"
+                    "Consumo general prorrateado desde %(plan)s:<br/>%(detail)s"
                 )
                 % {
                     "plan": self.plan_id.display_name,
@@ -287,7 +308,7 @@ class MrpCenterCapacityMaterialWizardLine(models.TransientModel):
         digits="Product Unit of Measure",
     )
     distribution_preview = fields.Char(
-        string="Prorrateo por rollos",
+        string="Distribución del consumo",
         compute="_compute_distribution_preview",
     )
 
@@ -323,12 +344,22 @@ class MrpCenterCapacityMaterialWizardLine(models.TransientModel):
                 locations.mapped("display_name")
             )
 
-    @api.constrains("quantity_to_consume")
+    @api.constrains("quantity_to_consume", "product_uom_id")
     def _check_quantity_to_consume(self):
+        precision = self.env["decimal.precision"].precision_get("Product Unit of Measure")
         for line in self:
-            if line.quantity_to_consume < 0:
+            if not isfinite(line.quantity_to_consume) or line.quantity_to_consume < 0:
                 raise ValidationError(
-                    _("El consumo general no puede ser negativo.")
+                    _("Indique una cantidad de consumo válida y mayor o igual a cero.")
+                )
+            if line.product_uom_id and float_compare(
+                line.quantity_to_consume,
+                float_round(line.quantity_to_consume, precision_rounding=line.product_uom_id.rounding),
+                precision_digits=precision,
+            ):
+                raise ValidationError(
+                    _("La cantidad de %s no respeta la precisión de su unidad.")
+                    % line.product_id.display_name
                 )
 
     @api.depends("planned_quantity", "consumed_quantity")
@@ -342,50 +373,70 @@ class MrpCenterCapacityMaterialWizardLine(models.TransientModel):
     @api.depends(
         "product_id",
         "product_uom_id",
-        "wizard_id.plan_id.line_ids.quantity_to_process",
+        "wizard_id.plan_id.line_ids.occupied_width_cm",
+        "wizard_id.plan_id.line_ids.lanes",
+        "wizard_id.plan_id.line_ids.can_operate_shift",
+        "wizard_id.plan_id.fixed_trim_width_cm",
+        "wizard_id.plan_id.free_width_cm",
     )
     def _compute_distribution_preview(self):
         for line in self:
-            targets = line._eligible_plan_lines()
-            total = sum(max(item.quantity_to_process, 0.0) for item in targets)
+            targets, weights = line._distribution_basis()
+            shares = prorate_quantity(100.0, weights)
+            labels = targets.execution_production_id.mapped("display_name")
+            if weights[-1]:
+                labels.append(_("Reproceso"))
             line.distribution_preview = ", ".join(
-                "%s: %.2f%%"
-                % (
-                    item.execution_production_id.display_name,
-                    item.quantity_to_process / total * 100.0 if total else 0.0,
-                )
-                for item in targets
+                "%s: %.2f%%" % (label, share)
+                for label, share in zip(labels, shares)
             )
 
-    def _eligible_plan_lines(self):
+    def _distribution_basis(self):
         self.ensure_one()
-        return self._active_plan_lines()
+        plan = self.wizard_id.plan_id
+        lines = self._active_plan_lines()
+        kg = self.env.ref("uom.product_uom_kgm")
+        return lines, capacity_consumption_weights(
+            lines.mapped("occupied_width_cm"), lines.mapped("lanes"),
+            by_weight=self.product_uom_id.category_id == kg.category_id,
+            reprocess_width=plan.fixed_trim_width_cm + plan.free_width_cm,
+        )
 
     def _active_plan_lines(self):
         self.ensure_one()
         return self.wizard_id.plan_id.line_ids.filtered(
             lambda plan_line: (
-                plan_line.execution_production_id.fecha_inicio_turno
+                plan_line.can_operate_shift
                 and plan_line.quantity_to_process > 0
             )
         )
 
     def _prorated_allocations(self):
         self.ensure_one()
-        plan_lines = self._eligible_plan_lines()
-        total_rolls = sum(
-            max(line.quantity_to_process, 0.0) for line in plan_lines
-        )
-        if not plan_lines or total_rolls <= 0:
+        plan_lines, weights = self._distribution_basis()
+        if not plan_lines or not sum(weights[:-1]):
             raise UserError(
-                _("No hay órdenes activas con rollos asignados para %s.")
+                _("No hay órdenes activas con bandas asignadas para %s.")
                 % self.product_id.display_name
+            )
+        if len(plan_lines) != len(self.wizard_id.plan_id.line_ids):
+            raise UserError(
+                _("Las órdenes del plan deben tener el turno activo para registrar el consumo general.")
             )
 
         allocations = []
+        rounding = self.product_uom_id.rounding
+        if float_compare(
+            self.quantity_to_consume, 0.0, precision_rounding=rounding,
+        ) <= 0:
+            raise UserError(
+                _("La cantidad de %s es menor que la precisión de su unidad.")
+                % self.product_id.display_name
+            )
         production_quantities = prorate_quantity(
             self.quantity_to_consume,
-            [line.quantity_to_process for line in plan_lines],
+            weights,
+            rounding=rounding,
         )
         for plan_line, production_quantity in zip(
             plan_lines, production_quantities
@@ -400,13 +451,11 @@ class MrpCenterCapacityMaterialWizardLine(models.TransientModel):
                     and move.product_uom == self.product_uom_id
                 )
             )
-            move_created = False
             if not moves:
-                moves = self._create_component_move(
-                    production,
-                    production_quantity,
+                allocations.append(
+                    self._allocation(production, production.location_src_id, production_quantity)
                 )
-                move_created = True
+                continue
             demand_total = sum(max(move.product_uom_qty, 0.0) for move in moves)
             move_weights = (
                 [max(move.product_uom_qty, 0.0) for move in moves]
@@ -414,18 +463,41 @@ class MrpCenterCapacityMaterialWizardLine(models.TransientModel):
                 else [1.0] * len(moves)
             )
             move_quantities = prorate_quantity(
-                production_quantity, move_weights
+                production_quantity, move_weights, rounding=rounding,
             )
             for move, move_quantity in zip(moves, move_quantities):
-                allocations.append(
-                    {
-                        "production": production,
-                        "move": move,
-                        "quantity": move_quantity,
-                        "move_created": move_created,
-                    }
-                )
+                if move_quantity > 0:
+                    allocations.append(self._allocation(
+                        production, move.location_id, move_quantity, move,
+                    ))
+        if production_quantities[-1] > 0:
+            located = defaultdict(float)
+            for allocation in allocations:
+                located[allocation["location"]] += allocation["quantity"]
+            if not located:
+                located[plan_lines[:1].execution_production_id.location_src_id] = 1
+            reprocess_quantities = prorate_quantity(
+                production_quantities[-1], located.values(), rounding=rounding,
+            )
+            for location, quantity in zip(located, reprocess_quantities):
+                if quantity > 0:
+                    allocations.append(self._allocation(False, location, quantity))
         return allocations
+
+    def _allocation(self, production, location, quantity, move=False):
+        if not location:
+            raise UserError(
+                _("Indique una ubicación de origen para %s.") % self.product_id.display_name
+            )
+        return {
+            "production": production,
+            "move": move,
+            "location": location,
+            "product": self.product_id,
+            "uom": self.product_uom_id,
+            "line": self,
+            "quantity": quantity,
+        }
 
     def _create_component_move(self, production, quantity):
         self.ensure_one()

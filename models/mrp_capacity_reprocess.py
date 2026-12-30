@@ -1,8 +1,9 @@
+from collections import defaultdict
 from math import isfinite
 
-from odoo import _, fields, models
-from odoo.exceptions import UserError
-from odoo.tools import float_compare, float_round
+from odoo import _, api, fields, models
+from odoo.exceptions import UserError, ValidationError
+from odoo.tools import float_compare, float_is_zero, float_round
 
 
 REPROCESS_RESULT_TYPES = [
@@ -41,6 +42,36 @@ class MrpProduction(models.Model):
         readonly=True,
         copy=False,
     )
+    capacity_reprocess_roll_count = fields.Float(
+        string="Rollos de refile fijo",
+        compute="_compute_capacity_reprocess_totals",
+        digits="Product Unit of Measure",
+    )
+    capacity_reprocess_weight_kg = fields.Float(
+        string="Peso de reproceso (kg)",
+        compute="_compute_capacity_reprocess_totals",
+        digits=(16, 3),
+    )
+    capacity_reprocess_consumption_ids = fields.One2many(
+        related="capacity_reprocess_plan_id.reprocess_consumption_ids",
+        string="Consumo asignado al reproceso",
+        readonly=True,
+    )
+
+    @api.depends(
+        "capacity_reprocess_result_ids.result_type",
+        "capacity_reprocess_result_ids.roll_quantity",
+        "product_qty", "qty_produced", "state",
+    )
+    def _compute_capacity_reprocess_totals(self):
+        for order in self:
+            edges = order.capacity_reprocess_result_ids.filtered(
+                lambda result: result.result_type in ("fixed_left", "fixed_right")
+            )
+            order.capacity_reprocess_roll_count = sum(edges.mapped("roll_quantity"))
+            order.capacity_reprocess_weight_kg = (
+                order.qty_produced if order.state == "done" else order.product_qty
+            )
 
     def action_open_capacity_reprocess_receipt(self):
         self.ensure_one()
@@ -81,12 +112,16 @@ class MrpProduction(models.Model):
             raise UserError(_("La orden ya está cerrada o tiene una entrada registrada."))
         if (
             self.fecha_inicio_turno
-            or self.move_raw_ids.filtered(lambda move: move.state != "cancel")
             or self.workorder_ids.filtered(lambda workorder: workorder.state != "cancel")
         ):
             raise UserError(
-                _("La orden de reproceso debe estar sin turno, operaciones ni componentes activos.")
+                _("La orden de reproceso debe estar sin turno ni operaciones activas.")
             )
+        if self.move_raw_ids.filtered(
+            lambda move: move.state != "cancel"
+            and (not move.capacity_reprocess_component or move.state == "done")
+        ):
+            raise UserError(_("Revise los componentes ya preparados de esta orden de reproceso."))
         kg = self.env.ref("uom.product_uom_kgm")
         if (
             self.company_id != plan.company_id
@@ -104,6 +139,79 @@ class MrpProduction(models.Model):
                 _("Para recibir kilos de reproceso, configure el producto por lote o sin seguimiento.")
             )
 
+    def _prepare_capacity_reprocess_components(self):
+        self.ensure_one()
+        entries = self.capacity_reprocess_consumption_ids
+        grouped = defaultdict(float)
+        for entry in entries:
+            key = (entry.product_id, entry.product_uom_id, entry.location_id)
+            grouped[key] += entry.quantity
+        active_moves = self.move_raw_ids.filtered(lambda move: move.state != "cancel")
+        if not active_moves:
+            for (product, uom, location), quantity in grouped.items():
+                values = self._get_move_raw_values(product, quantity, uom)
+                values.update({
+                    "name": product.display_name,
+                    "location_id": location.id,
+                    "warehouse_id": location.warehouse_id.id,
+                    "consumo_real": quantity,
+                    "capacity_reprocess_component": True,
+                })
+                active_moves |= self.env["stock.move"].create(values)
+        recorded = {
+            (move.product_id, move.product_uom, move.location_id): move.consumo_real
+            for move in active_moves
+        }
+        if len(recorded) != len(active_moves) or recorded.keys() != grouped.keys() or any(
+            float_compare(recorded[key], qty, precision_rounding=key[1].rounding)
+            for key, qty in grouped.items()
+        ):
+            raise UserError(_("Los componentes no coinciden con el consumo asignado al reproceso."))
+        return active_moves
+
+    def _post_capacity_reprocess_components(self, moves):
+        self.ensure_one()
+        needed = defaultdict(float)
+        reservations = defaultdict(float)
+        for move in moves:
+            key = (move.product_id, move.location_id)
+            uom = move.product_id.uom_id
+            needed[key] += move.product_uom._compute_quantity(
+                move.consumo_real, uom, round=False,
+            )
+            reservations[key] += sum(
+                line.product_uom_id._compute_quantity(line.quantity, uom, round=False)
+                for line in move.move_line_ids
+            )
+        for (product, location), quantity in needed.items():
+            if not product.is_storable:
+                continue
+            quants = self.env["stock.quant"].sudo().search([
+                ("product_id", "=", product.id),
+                ("location_id", "child_of", location.id),
+                ("company_id", "in", [False, self.company_id.id]),
+            ])
+            available = (
+                sum(quants.mapped("quantity")) - sum(quants.mapped("reserved_quantity"))
+                + reservations[product, location]
+            )
+            if float_compare(quantity, available, precision_rounding=product.uom_id.rounding) > 0:
+                raise UserError(
+                    _("Existencias insuficientes de %(product)s en %(location)s para el reproceso.")
+                    % {"product": product.display_name, "location": location.display_name}
+                )
+        for move in moves:
+            move._set_quantity_done(move.consumo_real)
+            if move.has_tracking != "none" and move.move_line_ids.filtered(
+                lambda line: not line.lot_id and not line.lot_name
+                and not float_is_zero(line.quantity, precision_rounding=line.product_uom_id.rounding)
+            ):
+                raise UserError(
+                    _("Falta el lote de %s para registrar su consumo en el reproceso.")
+                    % move.product_id.display_name
+                )
+            move.picked = True
+
     def _receive_capacity_reprocess(self, weight_kg, lot_name):
         self.ensure_one()
         self.check_access("write")
@@ -112,7 +220,7 @@ class MrpProduction(models.Model):
         self.env.cr.execute(
             "SELECT id FROM mrp_production WHERE id = %s FOR UPDATE", (self.id,)
         )
-        self.invalidate_recordset(["state", "move_finished_ids"])
+        self.invalidate_recordset(["state", "move_raw_ids", "move_finished_ids"])
         self._check_capacity_reprocess_receipt()
         self = self.with_company(self.company_id)
         self._check_company()
@@ -124,8 +232,12 @@ class MrpProduction(models.Model):
             raise UserError(_("Indique un peso real mayor que cero en kilogramos."))
         weight_kg = float_round(weight_kg, precision_rounding=rounding)
 
+        raw_moves = self._prepare_capacity_reprocess_components()
         if self.state == "draft":
             self.action_confirm()
+        draft_moves = raw_moves.filtered(lambda move: move.state == "draft")
+        if draft_moves:
+            draft_moves._action_confirm(merge=False)
         output = self.move_finished_ids.filtered(lambda move: move.state != "cancel")
         if (
             len(output) != 1
@@ -146,6 +258,7 @@ class MrpProduction(models.Model):
             else self.env["stock.lot"]
         )
         self.write({"qty_producing": weight_kg, "lot_producing_id": lot.id})
+        self._post_capacity_reprocess_components(raw_moves)
 
         output_order = self.with_context(no_procurement=True)
         output_order._post_inventory(cancel_backorder=True)
@@ -155,6 +268,12 @@ class MrpProduction(models.Model):
             or (lot and output.move_line_ids.lot_id != lot)
         ):
             raise UserError(_("No se pudo verificar la entrada del reproceso en inventario."))
+        if raw_moves.filtered(
+            lambda move: move.state != "done" or float_compare(
+                move.quantity, move.consumo_real, precision_rounding=move.product_uom.rounding,
+            )
+        ):
+            raise UserError(_("El consumo del reproceso no coincide con el asignado en el plan."))
         self.write(
             {
                 "date_finished": fields.Datetime.now(),
@@ -194,6 +313,69 @@ class MrpProduction(models.Model):
                 "company_id": self.company_id.id,
             }
         )
+
+
+class StockMove(models.Model):
+    _inherit = "stock.move"
+
+    capacity_reprocess_component = fields.Boolean(copy=False, readonly=True)
+
+
+class StockMoveLine(models.Model):
+    _inherit = "stock.move.line"
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        if self.env.context.get("line_report_capacity_completion_plan_id"):
+            vals_list = [self._capacity_stock_line_quantity(vals) for vals in vals_list]
+        return super().create(vals_list)
+
+    def write(self, vals):
+        if self.env.context.get("line_report_capacity_completion_plan_id"):
+            vals = self._capacity_stock_line_quantity(vals)
+        return super().write(vals)
+
+    @staticmethod
+    def _capacity_stock_line_quantity(vals):
+        # custom_novici still supplies qty_done when closing manufacturing orders.
+        values = dict(vals)
+        if "qty_done" in values:
+            values.setdefault("quantity", values.pop("qty_done"))
+        return values
+
+
+class MrpCenterCapacityReprocessConsumption(models.Model):
+    _name = "debytex.mrp.center.capacity.reprocess.consumption"
+    _description = "Consumo general asignado al reproceso"
+    _check_company_auto = True
+
+    plan_id = fields.Many2one(
+        "debytex.mrp.center.capacity.plan", required=True, index=True, ondelete="cascade",
+    )
+    company_id = fields.Many2one(related="plan_id.company_id", store=True, index=True)
+    product_id = fields.Many2one(
+        "product.product", string="Material", required=True, check_company=True,
+    )
+    product_uom_id = fields.Many2one("uom.uom", string="Unidad", required=True)
+    location_id = fields.Many2one(
+        "stock.location", string="Desde", required=True, check_company=True,
+    )
+    quantity = fields.Float(string="Consumo asignado", required=True, digits="Product Unit of Measure")
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        entries = super().create(vals_list)
+        entries.plan_id.check_access("write")
+        for entry in entries:
+            if entry.plan_id.state != "started" or entry.plan_id.reprocess_production_id:
+                raise UserError(_("Capture el consumo de reproceso durante el turno del plan."))
+            if (
+                entry.location_id.usage != "internal"
+                or not isfinite(entry.quantity) or entry.quantity <= 0
+                or entry.product_uom_id.category_id != entry.product_id.uom_id.category_id
+            ):
+                raise ValidationError(_("Revise la ubicación, cantidad y unidad del consumo de reproceso."))
+        return entries
 
 
 class MrpCenterCapacityReprocessResult(models.Model):

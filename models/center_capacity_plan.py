@@ -14,6 +14,7 @@ from ..services.capacity import (
     compute_width_capacity,
     has_required_attribute_values,
     maximum_lanes,
+    shaft_runs,
 )
 from .mrp_production_parameters import LINE_REPORT_PARAMETER_FIELD_MAP
 
@@ -198,6 +199,13 @@ class MrpCenterCapacityPlan(models.Model):
         copy=False,
         ondelete="set null",
     )
+    reprocess_consumption_ids = fields.One2many(
+        "debytex.mrp.center.capacity.reprocess.consumption",
+        "plan_id",
+        string="Consumo de reproceso",
+        copy=False,
+        readonly=True,
+    )
     can_generate_reprocess = fields.Boolean(
         string="Puede generar reproceso",
         compute="_compute_reprocess_summary",
@@ -307,6 +315,7 @@ class MrpCenterCapacityPlan(models.Model):
     def _execute_start_shifts(self):
         """Split partial quantities and start every proposed MO atomically."""
         self.ensure_one()
+        self._lock_capacity_plan()
         self._validate_capacity_start()
 
         for line in self.line_ids.sorted(key=lambda item: (item.sequence, item.id)):
@@ -332,10 +341,21 @@ class MrpCenterCapacityPlan(models.Model):
     def action_finish_shifts(self):
         """Close every order started by this capacity proposal atomically."""
         self.ensure_one()
+        self._lock_capacity_plan()
         if self.state != "started":
             raise UserError(_("Esta propuesta no tiene un turno activo."))
 
-        for line in self.line_ids.sorted(key=lambda item: (item.sequence, item.id)):
+        lines = self.line_ids.sorted(key=lambda item: (item.sequence, item.id))
+        if self.reprocess_consumption_ids:
+            registered = lines.execution_production_id.rollo_ids.filtered(
+                lambda roll: roll.active and not roll.turno_id
+            ) | self._capacity_execution_closures().rollo_ids.filtered("active")
+            if not registered:
+                raise UserError(
+                    _("Registre los rollos fabricados antes de finalizar el turno con consumo de reproceso.")
+                )
+
+        for line in lines:
             production = line.execution_production_id
             if not production:
                 raise UserError(
@@ -343,6 +363,8 @@ class MrpCenterCapacityPlan(models.Model):
                     % line.production_id.display_name
                 )
             if production.fecha_inicio_turno:
+                if not line.can_operate_shift:
+                    raise UserError(_("La orden %s tiene otro turno activo.") % production.display_name)
                 production.action_cerrar_turno()
 
         self.write(
@@ -360,6 +382,16 @@ class MrpCenterCapacityPlan(models.Model):
             "view_mode": "form",
             "target": "current",
         }
+
+    def _lock_capacity_plan(self):
+        self.ensure_one()
+        self.check_access("write")
+        self.flush_recordset(["state", "reprocess_production_id"])
+        self.env.cr.execute(
+            "SELECT id FROM debytex_mrp_center_capacity_plan WHERE id = %s FOR UPDATE",
+            (self.id,),
+        )
+        self.invalidate_recordset(["state", "reprocess_production_id"], flush=False)
 
     def action_open_reprocess_wizard(self):
         """Review the calculated outputs before creating one reprocess MO."""
@@ -419,9 +451,7 @@ class MrpCenterCapacityPlan(models.Model):
         self.ensure_one()
         if self.state != "started":
             raise UserError(_("Sólo puede consumir durante un turno activo."))
-        active_lines = self.line_ids.filtered(
-            lambda line: line.execution_production_id.fecha_inicio_turno
-        )
+        active_lines = self.line_ids.filtered("can_operate_shift")
         if not active_lines:
             raise UserError(_("No hay órdenes con un turno activo."))
         wizard = self.env[
@@ -452,6 +482,18 @@ class MrpCenterCapacityPlan(models.Model):
                 production_ids.append(production.id)
         return self.env["mrp.production"].browse(production_ids).exists()
 
+    def _capacity_productions_to_send(self):
+        self.ensure_one()
+        orders = self._capacity_productions().filtered(
+            lambda order: order.state in ("confirmed", "progress", "to_close")
+            and not order.fecha_inicio_turno
+        )
+        closures = self._capacity_execution_closures()
+        if closures:
+            produced = closures.filtered(lambda closure: closure.rollo_ids.filtered("active")).production_id
+            return orders & produced
+        return orders.filtered(lambda order: order.rollo_ids.filtered("active"))
+
     def _capacity_related_productions(self):
         """Include partial-order chains used by the existing final outputs."""
         self.ensure_one()
@@ -469,9 +511,33 @@ class MrpCenterCapacityPlan(models.Model):
             order="fecha_inicio, id",
         )
 
-    def action_send_all_to_stock(self):
-        """Finish every still-open manufacturing order in this proposal."""
+    def _capacity_execution_closures(self):
+        """Find the closure of this plan for each executed order."""
         self.ensure_one()
+        closures = self.env["produccion.turno.cierre"]
+        for line in self.line_ids.filtered("execution_production_id"):
+            production = line.execution_production_id
+            shift = line.shift_history_id
+            closure = shift.turn_closure_id
+            if not closure and self.started_at:
+                domain = [
+                    ("production_id", "=", production.id),
+                    ("fecha_cierre", ">=", self.started_at),
+                    ("fecha_cierre", "<=", self.closed_at or fields.Datetime.now()),
+                ]
+                if shift.started_at:
+                    domain.append(("fecha_inicio", "=", shift.started_at))
+                matches = closures.search(domain, limit=2)
+                if len(matches) == 1:
+                    closure = matches
+            if closure and closure.production_id == production:
+                closures |= closure
+        return closures
+
+    def action_send_all_to_stock(self):
+        """Send the outputs of this plan and leave orders without rolls open."""
+        self.ensure_one()
+        self._lock_capacity_plan()
         if self.state != "closed":
             raise UserError(
                 _("Finalice el turno antes de enviar las órdenes a almacén.")
@@ -484,17 +550,41 @@ class MrpCenterCapacityPlan(models.Model):
             raise UserError(
                 _("No hay órdenes pendientes para enviar a almacén.")
             )
-        if productions.filtered("fecha_inicio_turno"):
-            raise UserError(
-                _("Todas las órdenes deben tener el turno finalizado.")
-            )
+        produced = self._capacity_productions_to_send()
+        pending = productions - produced
+        productions = produced
+        if not productions:
+            raise UserError(_("No hay órdenes con rollos activos y el turno finalizado para enviar a almacén."))
+        for order in productions:
+            order._sync_qty_with_rollos()
+        partials = productions.filtered(
+            lambda order: float_compare(
+                order.qty_producing, order.product_qty,
+                precision_rounding=order.product_uom_id.rounding,
+            ) < 0
+        )
         result = productions.with_context(
             active_model="mrp.production",
             active_ids=productions.ids,
             active_id=productions[:1].id,
+            skip_backorder=True,
+            mo_ids_to_backorder=partials.ids,
+            line_report_capacity_completion_plan_id=self.id,
         ).button_mark_done()
         if isinstance(result, dict):
             return result
+        if pending:
+            return {
+                "type": "ir.actions.client",
+                "tag": "display_notification",
+                "params": {
+                    "title": _("Rollos enviados a almacén"),
+                    "message": _("Órdenes pendientes de envío: %s.")
+                    % ", ".join(pending.mapped("name")),
+                    "type": "info",
+                    "next": {"type": "ir.actions.client", "tag": "reload"},
+                },
+            }
         return {"type": "ir.actions.client", "tag": "reload"}
 
     def action_final_production_report_all(self):
@@ -533,7 +623,7 @@ class MrpCenterCapacityPlan(models.Model):
             raise UserError(
                 _("Finalice el turno antes de exportar la lista de rollos.")
             )
-        turns = self._capacity_closed_turns()
+        turns = self._capacity_execution_closures() or self._capacity_closed_turns()
         if not turns:
             raise UserError(
                 _("Las órdenes de la propuesta no tienen turnos cerrados.")
@@ -571,7 +661,7 @@ class MrpCenterCapacityPlan(models.Model):
             top=Side(style="thin"),
             bottom=Side(style="thin"),
         )
-        widths = (20, 20, 38, 20, 12, 14, 22, 18, 14)
+        widths = (20, 20, 48, 32, 12, 14, 22, 21, 14)
         for index, width in enumerate(widths, start=1):
             sheet.column_dimensions[
                 sheet.cell(row=1, column=index).column_letter
@@ -622,6 +712,7 @@ class MrpCenterCapacityPlan(models.Model):
             cell.border = border
 
         timezone = pytz.timezone(self.env.user.tz or "UTC")
+        wrapped = Alignment(horizontal="left", vertical="center", wrap_text=True)
         rolls = self.env["produccion.rollo.line"].with_context(
             active_test=False
         ).search(
@@ -635,7 +726,7 @@ class MrpCenterCapacityPlan(models.Model):
             production = roll.production_id
             values = (
                 production.display_name,
-                production.origin or "",
+                production.sale_order_id.name or production.origin or "",
                 production.product_id.display_name,
                 roll.turno_id.display_name,
                 roll.numero_rollo or "",
@@ -646,7 +737,7 @@ class MrpCenterCapacityPlan(models.Model):
             )
             for column, value in enumerate(values, start=1):
                 cell = sheet.cell(row=row, column=column, value=value)
-                cell.alignment = centered
+                cell.alignment = wrapped if column in (3, 4) else centered
                 cell.border = border
                 if not roll.active:
                     cell.fill = archived_fill
@@ -657,6 +748,22 @@ class MrpCenterCapacityPlan(models.Model):
                 archived_count += 1
             row += 1
 
+        missing = self._capacity_productions() - rolls.production_id
+        for production in missing:
+            values = (
+                production.display_name,
+                production.sale_order_id.name or production.origin or "",
+                production.product_id.display_name,
+                "", "", "", "", "", _("Sin rollos"),
+            )
+            for column, value in enumerate(values, start=1):
+                cell = sheet.cell(row=row, column=column, value=value)
+                cell.alignment = wrapped if column in (3, 4) else centered
+                cell.border = border
+            row += 1
+
+        sheet.freeze_panes = "A6"
+        sheet.auto_filter.ref = f"A5:I{max(5, row - 1)}"
         row += 1
         sheet.merge_cells(start_row=row, start_column=1, end_row=row, end_column=4)
         sheet.cell(row=row, column=1, value=_("TOTALES"))
@@ -911,35 +1018,37 @@ class MrpCenterCapacityPlan(models.Model):
         return float(match.group(0).replace(",", ".")) if match else 0.0
 
     def _capacity_reprocess_roll_quantity(self):
-        """Estimate from the plan until it closes, then count only its rolls."""
+        """Estimate shaft runs from planned or recorded rolls per order."""
         self.ensure_one()
         if self.state != "closed":
-            return max(self.line_ids.mapped("allocated_rolls"), default=0.0)
+            return shaft_runs(
+                self.line_ids.mapped("allocated_rolls"), self.line_ids.mapped("lanes"),
+            )
 
-        quantities = []
-        closures = self.env["produccion.turno.cierre"]
-        for line in self.line_ids.filtered("execution_production_id"):
-            production = line.execution_production_id
-            shift = line.shift_history_id
-            closure = shift.turn_closure_id
-            if not closure and self.started_at and self.closed_at:
-                # Older proposals may lack a direct link to their closure.
-                domain = [
-                    ("production_id", "=", production.id),
-                    ("fecha_cierre", ">=", self.started_at),
-                    ("fecha_cierre", "<=", self.closed_at),
-                ]
-                if shift.started_at:
-                    domain.append(("fecha_inicio", "=", shift.started_at))
-                matches = closures.search(domain, limit=2)
-                if len(matches) == 1:
-                    closure = matches
-            if closure and closure.production_id == production:
-                quantities.append(len(closure.rollo_ids.filtered("active")))
-        return max(quantities, default=0.0)
+        rolls_by_order = {
+            closure.production_id.id: len(closure.rollo_ids.filtered("active"))
+            for closure in self._capacity_execution_closures()
+        }
+        lines = self.line_ids.filtered("execution_production_id")
+        return shaft_runs(
+            (rolls_by_order.get(line.execution_production_id.id, 0) for line in lines),
+            lines.mapped("lanes"),
+        )
 
     def _capacity_reprocess_result_values(self, roll_quantity=None):
         self.ensure_one()
+        if self.reprocess_production_id:
+            lines = self.reprocess_production_id.capacity_reprocess_result_ids
+            labels = dict(lines._fields["result_type"]._description_selection(self.env))
+            return [
+                {
+                    "label": labels[line.result_type],
+                    "width_cm": line.width_cm,
+                    "roll_quantity": line.roll_quantity,
+                    "estimated_weight_kg": line.estimated_weight_kg,
+                }
+                for line in lines
+            ]
         rolls = (
             self._capacity_reprocess_roll_quantity()
             if roll_quantity is None
@@ -962,17 +1071,20 @@ class MrpCenterCapacityPlan(models.Model):
         "attribute_filter_ids.attribute_key",
         "attribute_filter_ids.value_id",
         "line_ids.allocated_rolls",
+        "line_ids.lanes",
         "line_ids.execution_production_id",
         "line_ids.shift_history_id.turn_closure_id.rollo_ids.active",
         "started_at",
         "closed_at",
-        "reprocess_production_id",
+        "reprocess_production_id.capacity_reprocess_result_ids.width_cm",
+        "reprocess_production_id.capacity_reprocess_result_ids.roll_quantity",
+        "reprocess_production_id.capacity_reprocess_result_ids.estimated_weight_kg",
     )
     def _compute_reprocess_summary(self):
         for plan in self:
             results = plan._capacity_reprocess_result_values()
-            plan.reprocess_roll_quantity = (
-                results[0]["roll_quantity"] if results else 0.0
+            plan.reprocess_roll_quantity = max(
+                (result["roll_quantity"] for result in results), default=0.0,
             )
             plan.reprocess_total_width_cm = sum(
                 result["width_cm"] for result in results
@@ -996,7 +1108,9 @@ class MrpCenterCapacityPlan(models.Model):
         "reprocess_estimated_weight_kg",
         "attribute_filter_ids.attribute_key",
         "attribute_filter_ids.value_id",
-        "reprocess_production_id",
+        "reprocess_production_id.capacity_reprocess_result_ids.width_cm",
+        "reprocess_production_id.capacity_reprocess_result_ids.roll_quantity",
+        "reprocess_production_id.capacity_reprocess_result_ids.estimated_weight_kg",
     )
     def _compute_reprocess_preview_html(self):
         labels = dict(ATTRIBUTE_FILTER_SELECTION)
@@ -1053,7 +1167,7 @@ class MrpCenterCapacityPlan(models.Model):
                 '<strong>Reproceso estimado</strong></div><div class="card-body">'
                 '<div class="mb-2">%s</div><table class="table table-sm mb-2">'
                 "<thead><tr><th>Resultado</th><th class='text-end'>Ancho</th>"
-                "<th class='text-end'>Rollos</th><th class='text-end'>Peso</th>"
+                "<th class='text-end'>Rollos por resultado</th><th class='text-end'>Peso</th>"
                 "</tr></thead><tbody>%s</tbody><tfoot><tr><th>Total</th>"
                 "<th class='text-end'>%.2f cm</th><th></th>"
                 "<th class='text-end'>%.3f kg</th></tr></tfoot></table>"
@@ -1066,6 +1180,39 @@ class MrpCenterCapacityPlan(models.Model):
                     escape(status),
                 )
             )
+
+class MrpProduction(models.Model):
+    _inherit = "mrp.production"
+
+    def _split_productions(self, *args, **kwargs):
+        # custom_novici clears the components of the new partial orders.
+        plan = self.env["debytex.mrp.center.capacity.plan"].browse(
+            self.env.context.get("line_report_capacity_completion_plan_id")
+        ).exists()
+        if not plan:
+            return super()._split_productions(*args, **kwargs)
+        lines = plan.line_ids.filtered(lambda line: line.execution_production_id in self)
+        snapshots = {
+            line.execution_production_id: (
+                line,
+                line.execution_production_id.product_qty,
+                line._capacity_component_snapshots(line.execution_production_id),
+            )
+            for line in lines
+        }
+        result = super()._split_productions(*args, **kwargs)
+        source = self.browse()
+        for order in result:
+            if order in self:
+                source = order
+                continue
+            if source in snapshots:
+                line, previous_qty, components = snapshots[source]
+                line._capacity_restore_remainder_components(order, components, previous_qty)
+                if not line.remainder_production_id:
+                    line.remainder_production_id = order
+        return result
+
 
 class MrpCenterCapacityPlanLine(models.Model):
     _name = "debytex.mrp.center.capacity.plan.line"
@@ -1297,6 +1444,7 @@ class MrpCenterCapacityPlanLine(models.Model):
         "execution_production_id.fecha_inicio_turno",
         "execution_production_id.state",
         "execution_production_id.turno_cierre_ids",
+        "shift_history_id.started_at",
     )
     def _compute_shift_actions(self):
         for line in self:
@@ -1306,6 +1454,10 @@ class MrpCenterCapacityPlanLine(models.Model):
                 line.plan_state == "started"
                 and production
                 and production.fecha_inicio_turno
+                and (
+                    not line.shift_history_id
+                    or line.shift_history_id.started_at == production.fecha_inicio_turno
+                )
                 and production.state not in ("done", "cancel")
             )
             line.can_relabel_roll = bool(
@@ -1356,11 +1508,13 @@ class MrpCenterCapacityPlanLine(models.Model):
         # registro.rollo.wizard form left in the database by an older version.
         action.update(
             {
+                "name": _("Registrar rollo - %s") % self.execution_production_id.display_name,
                 "view_id": wizard_view.id,
                 "views": [(wizard_view.id, "form")],
                 "target": "new",
             }
         )
+        action["context"]["default_capacity_plan_line_id"] = self.id
         return action
 
     def action_relabel_roll(self):
@@ -1714,10 +1868,19 @@ class MrpCenterCapacityPlanLine(models.Model):
             values = move.copy_data(
                 default=move._get_backorder_move_vals()
             )[0]
+            demand = move.product_uom_qty
+            if self.env.context.get("line_report_capacity_completion_plan_id") and move.bom_line_id:
+                bom_moves = production._get_moves_raw_values()
+                planned = sum(
+                    item["product_uom_qty"] for item in bom_moves
+                    if item.get("bom_line_id") == move.bom_line_id.id
+                    and item.get("product_uom") == move.product_uom.id
+                )
+                demand = planned or move.product_uom_qty
             snapshots.append(
                 {
                     "values": values,
-                    "demand": move.product_uom_qty,
+                    "demand": demand,
                     "rounding": move.product_uom.rounding or 0.01,
                 }
             )
