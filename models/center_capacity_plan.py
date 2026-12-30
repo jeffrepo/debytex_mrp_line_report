@@ -1184,6 +1184,15 @@ class MrpCenterCapacityPlan(models.Model):
 class MrpProduction(models.Model):
     _inherit = "mrp.production"
 
+    def pre_button_mark_done(self):
+        if self.env.context.get("line_report_capacity_completion_plan_id"):
+            moves = self.move_raw_ids.filtered(
+                lambda move: move.state not in ("done", "cancel")
+                and move.consumo_real > 0 and not move.picked
+            )
+            moves.picked = True
+        return super().pre_button_mark_done()
+
     def _split_productions(self, *args, **kwargs):
         # custom_novici clears the components of the new partial orders.
         plan = self.env["debytex.mrp.center.capacity.plan"].browse(

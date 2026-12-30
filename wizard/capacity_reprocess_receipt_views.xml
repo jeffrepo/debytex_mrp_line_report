@@ -5,6 +5,11 @@
         <field name="model">debytex.mrp.capacity.reprocess.receipt</field>
         <field name="arch" type="xml">
             <form string="Enviar reproceso a almacén">
+                <div class="alert alert-info" role="alert">
+                    Confirme el peso real. Odoo registrará la parte de materiales
+                    asignada al reproceso y el movimiento del producto. Si el
+                    destino es posproducción, valide el traslado en Inventario.
+                </div>
                 <group>
                     <field name="production_id"/>
                     <field name="product_id"/>

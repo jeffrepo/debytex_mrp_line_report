@@ -179,6 +179,8 @@ class TestCapacityReprocessReceipt(TransactionCase):
         plan.action_send_all_to_stock()
         self.assertEqual(first.state, "done")
         self.assertEqual(first.qty_produced, 2)
+        self.assertEqual(move.state, "done")
+        self.assertEqual(move.quantity, 2)
         self.assertIn(second.state, ("confirmed", "progress"))
         remainder = lines[0].remainder_production_id
         self.assertTrue(remainder)
